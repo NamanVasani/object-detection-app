@@ -29,11 +29,26 @@ function addDays(iso, days) {
 }
 function can(permission) { return state.perms.has(permission); }
 function setText(selector, text) { const el = $(selector); if (el) el.textContent = text; }
+/* "2026-12-30" or a full timestamp -> "30 Dec 2026"; anything unreadable is shown as it is. */
+function niceDate(value, options = {day: 'numeric', month: 'short', year: 'numeric'}) {
+  const text = String(value ?? '');
+  const date = new Date(text.length === 10 ? text + 'T12:00:00' : text);
+  return isNaN(date) ? text : date.toLocaleDateString('en-GB', options);
+}
+function niceDateTime(value) {
+  const date = new Date(value);
+  if (isNaN(date)) return String(value ?? '');
+  return `${niceDate(value)}, ${date.toLocaleTimeString('en-GB', {hour: 'numeric', minute: '2-digit', hour12: true})}`;
+}
+/* Short message at the top of the screen. Good news leaves after 4 seconds; errors stay until the next message. */
 function flash(message, isError = false) {
   const el = $('#status');
   if (!el) return;
+  clearTimeout(state.flashTimer);
+  state.loadError = false;
   el.textContent = message;
   el.classList.toggle('error', isError);
+  if (message && !isError) state.flashTimer = setTimeout(() => { el.textContent = ''; }, 4000);
 }
 
 async function api(url, options = {}) {
@@ -155,6 +170,7 @@ async function loadEvents({append = false, force = false} = {}) {
     const events = append ? state.events.concat(data.events) : data.events;
     const signature = JSON.stringify([data.total, events.map(e => [e.id, e.status, e.plate_text])]);
     $('#load-more').hidden = events.length >= data.total;
+    if (state.loadError) flash('');
     if (!force && !append && signature === state.signature) return;
     if (!force && !append && editing()) return;
     state.events = events;
@@ -163,8 +179,10 @@ async function loadEvents({append = false, force = false} = {}) {
     const keys = new Set(events.map(eventKey));
     state.selected.forEach(key => { if (!keys.has(key)) state.selected.delete(key); });
     renderEvents();
-    flash('');
-  } catch (error) { flash(`Could not load events: ${error.message} Retrying automatically.`, true); }
+  } catch (error) {
+    flash(`Could not load events: ${error.message} Retrying automatically.`, true);
+    state.loadError = true;
+  }
 }
 
 async function loadStats() {
@@ -228,8 +246,7 @@ function cardHtml(event, index) {
   const status = event.status || 'needs_review';
   const key = eventKey(event);
   const base = eventBase(event);
-  const time = new Date(event.timestamp);
-  const when = isNaN(time) ? esc(event.timestamp) : `${esc(event.date)} ${esc(time.toLocaleTimeString())}`;
+  const when = esc(niceDateTime(event.timestamp));
   const selected = state.selected.has(key);
   const privacy = event.privacy && event.privacy.faces_blurred ? ` · ${esc(event.privacy.faces_blurred)} face(s) blurred` : '';
   const intrusion = category === 'intrusion';
@@ -265,11 +282,10 @@ function quickCardHtml(event, index) {
   const label = CATEGORY_LABELS[category] || 'No helmet';
   const detection = event.event_detection || event.helmet || event.no_helmet || {};
   const base = eventBase(event);
-  const time = new Date(event.timestamp);
   return `<article class="card quick-card" tabindex="0" data-key="${esc(eventKey(event))}" data-index="${index}">
     <div class="card-head"><b>${esc(index + 1)} of ${esc(state.events.length)}${state.total > state.events.length ? '+' : ''}</b>
       <span>${detection.zoomed ? '<span class="badge zoomed">🔍 Auto-zoom</span> ' : ''}<span class="badge ${esc(category)}">${label}</span></span></div>
-    <p class="notice">${esc(event.date)} ${isNaN(time) ? '' : esc(time.toLocaleTimeString())} · ${sourceText(event)} · score ${esc(Number(detection.confidence).toFixed(2))}</p>
+    <p class="notice">${esc(niceDateTime(event.timestamp))} · ${sourceText(event)} · score ${esc(Number(detection.confidence).toFixed(2))}</p>
     <div class="quick-images">
       <button type="button" class="zoom" data-src="${base}person.jpg" data-caption="${esc(label)} person"><img src="${base}person.jpg" alt="${esc(label)} person crop"></button>
       <button type="button" class="zoom" data-src="${base}event.jpg" data-caption="Event context"><img src="${base}event.jpg" alt="Event context"></button>
@@ -522,7 +538,10 @@ function setRange(days) {
 
 /* ------------------------------------------------------------------ live camera */
 function stopCamera(message = '') {
-  if (state.cameraStream) state.cameraStream.getTracks().forEach(track => track.stop());
+  if (state.cameraStream) {
+    state.cameraStream.getTracks().forEach(track => track.stop());
+    state.ownPictureUntil = Date.now() + 8000;  // the server still holds our last picture for a few seconds
+  }
   state.cameraStream = null;
   const video = $('#camera-source');
   if (video) video.srcObject = null;
@@ -679,7 +698,7 @@ function syncStreams() {
   const image = $('#live-stream');
   const ownCamera = Boolean(state.cameraStream);  // show this device's camera locally; boxes come back as JSON
   $('#cam-wrap').hidden = !ownCamera;
-  const wantLive = live && !ownCamera && (state.status.sources || []).includes('live');
+  const wantLive = live && !ownCamera && Date.now() >= (state.ownPictureUntil || 0) && (state.status.sources || []).includes('live');
   if (wantLive && !image.getAttribute('src')) image.src = '/stream?source=live';
   if (!wantLive && image.getAttribute('src')) image.removeAttribute('src');
   image.hidden = !wantLive;
@@ -848,12 +867,12 @@ function chartSvg(days, start, end) {
     const x = left + index * slot + (slot - bar) / 2;
     const helmet = scale(day.helmet), violation = scale(day.no_helmet);
     const base = height - bottom;
-    const label = index % labelEvery === 0 ? `<text x="${x + bar / 2}" y="${height - 6}" text-anchor="middle">${esc(day.date.slice(5))}</text>` : '';
-    return `<g><title>${esc(day.date)}: ${day.no_helmet} no helmet, ${day.helmet} helmet</title>
+    const label = index % labelEvery === 0 ? `<text x="${x + bar / 2}" y="${height - 6}" text-anchor="middle">${esc(niceDate(day.date, {day: 'numeric', month: 'short'}))}</text>` : '';
+    return `<g><title>${esc(niceDate(day.date))}: ${day.no_helmet} no helmet, ${day.helmet} helmet</title>
       ${helmet ? `<rect class="bar-helmet" x="${x}" y="${base - helmet}" width="${bar}" height="${helmet}" rx="1.5"></rect>` : ''}
       ${violation ? `<rect class="bar-violation" x="${x}" y="${base - helmet - violation}" width="${bar}" height="${violation}" rx="1.5"></rect>` : ''}${label}</g>`;
   }).join('');
-  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Events per day from ${esc(start)} to ${esc(end)}">
+  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Events per day from ${esc(niceDate(start))} to ${esc(niceDate(end))}">
     <line class="axis" x1="${left}" y1="${height - bottom}" x2="${width}" y2="${height - bottom}"></line>
     <text x="${left - 6}" y="${top + 8}" text-anchor="end">${peak}</text><text x="${left - 6}" y="${height - bottom}" text-anchor="end">0</text>
     ${bars}</svg>`;
@@ -872,7 +891,7 @@ async function loadAnalytics() {
     $('#offender-rows').innerHTML = repeat.offenders.map(row => `<tr>
       <td><button type="button" class="ghost plate-link" data-plate="${esc(row.plate_text)}">${esc(row.plate_text)}</button></td>
       <td>${esc(row.events)}</td><td>${esc(row.confirmed)}</td><td>${esc(row.cameras.join(', ') || '—')}</td>
-      <td>${esc(String(row.last_seen).replace('T', ' ').slice(0, 16))}</td></tr>`).join('')
+      <td>${esc(niceDateTime(row.last_seen))}</td></tr>`).join('')
       || '<tr><td colspan="5" class="muted">No plate appears twice in this period.</td></tr>';
   } catch (error) { $('#a-chart').innerHTML = `<p class="error">${esc(error.message)}</p>`; }
 }
@@ -1019,7 +1038,7 @@ async function loadSettings() {
     Promise.all([api('/api/settings/intrusion'), api('/api/cameras')]).then(([settings, data]) => fillIntrusion(settings, data.cameras || [])),
     loadUsers(),
     api('/api/audit?limit=200').then(data => {
-      $('#audit-rows').innerHTML = data.entries.map(entry => `<tr><td>${esc(entry.at.replace('T', ' ').slice(0, 19))}</td>
+      $('#audit-rows').innerHTML = data.entries.map(entry => `<tr><td>${esc(niceDateTime(entry.at))}</td>
         <td>${esc(entry.user)}</td><td>${esc(entry.action)}</td><td>${esc(entry.target)}</td></tr>`).join('')
         || '<tr><td colspan="4" class="muted">No entries yet.</td></tr>';
     }),
@@ -1028,7 +1047,7 @@ async function loadSettings() {
   $('#privacy-info').innerHTML = `<p>Retention: ${status.retention_days ? esc(status.retention_days) + ' days' : 'events are kept until deleted'}${status.keep_confirmed ? '; confirmed events are kept until you delete them' : ''}.</p>
     <p>Privacy mode: ${status.privacy_mode ? 'on — faces are blurred and plates are not stored for riders wearing a helmet' : 'off'}.</p>
     <p>Data stays on this server. Use exports to keep records outside the retention window.</p>
-    <p>Last backup: ${status.backup ? `${esc(status.backup.at.replace('T', ' '))} · ${esc(Math.round(status.backup.bytes / 1024 / 1024 * 10) / 10)} MB · ${status.backup.encrypted ? 'encrypted' : 'not encrypted'} · ${esc(status.backup.folder)}` : 'none yet (runs nightly at 02:00)'}.</p>`;
+    <p>Last backup: ${status.backup ? `${esc(niceDateTime(status.backup.at))} · ${esc(Math.round(status.backup.bytes / 1024 / 1024 * 10) / 10)} MB · ${status.backup.encrypted ? 'encrypted' : 'not encrypted'} · ${esc(status.backup.folder)}` : 'none yet (runs nightly at 02:00)'}.</p>`;
   const results = await Promise.allSettled(tasks);
   const failed = results.find(result => result.status === 'rejected');
   if (failed) setText('#cameras-msg', failed.reason.message);

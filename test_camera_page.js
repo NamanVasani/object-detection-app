@@ -172,6 +172,8 @@ async function testReviewRenderingAndFilters() {
   await settle();
   const review = env.requests.filter(r => r.url === '/api/review').pop();
   assert.equal(JSON.parse(review.options.body).plate_text, 'GJ05XY9999');
+  assert.equal(document.querySelector('#status').textContent, 'Review saved', 'The message survives the list refresh');
+  assert.match(document.querySelector('#events .card').textContent, /\d{1,2} [A-Z][a-z]{2,3} \d{4}, \d{1,2}:\d{2} [ap]m/i, 'Readable date');
   env.reviewFails = true;
   document.querySelectorAll('#events .card')[1].querySelector('.save').click();
   await settle();
@@ -264,6 +266,8 @@ async function testCameraAndVideo() {
   assert.equal(document.querySelector('#live-stream').getAttribute('src'), null);
   run("selectTab('live')");
   await settle();
+  assert.equal(document.querySelector('#live-stream').getAttribute('src'), null, 'Own last picture is not shown after Stop');
+  run('state.ownPictureUntil = 0; syncStreams()');
   assert.equal(document.querySelector('#live-stream').getAttribute('src'), '/stream?source=live');
   run("selectTab('review')");
   assert.equal(document.querySelector('#live-stream').getAttribute('src'), null);

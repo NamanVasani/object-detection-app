@@ -228,6 +228,11 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(status["status"], "Camera permission denied")
                 self.assertTrue(status["camera_enabled"])
                 self.assertTrue(status["video_enabled"])
+                self.assertIn("live", status["sources"])
+                server.live_at -= 60  # the camera was stopped a minute ago
+                with urlopen(f"http://127.0.0.1:{port}/api/status") as response:
+                    self.assertNotIn("live", json.load(response)["sources"])
+                server.update_frame(b"test-frame")
                 with urlopen(f"http://127.0.0.1:{port}/api/events?date={date.today().isoformat()}") as response:
                     events = json.load(response)["events"]
                 self.assertEqual({event["category"] for event in events}, {"helmet", "no_helmet"})

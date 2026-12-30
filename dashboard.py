@@ -29,6 +29,7 @@ from event_store import (STORAGE, RETENTION_DAYS, KEEP_CONFIRMED, PRIVACY_MODE, 
 PROJECT = Path(__file__).resolve().parent
 STATIC = PROJECT / "static"
 DEFAULT_PORT = 8003
+LIVE_SECONDS = 5  # a live picture older than this is not shown any more
 SESSION_COOKIE = "helmet_session"
 MAX_VIDEO_BYTES = 250 * 1024 * 1024
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
@@ -111,6 +112,7 @@ class DashboardServer:
                                                              else extra_hosts) if item.strip()}
         self.frame_lock = threading.Lock()
         self.frames = {}
+        self.live_at = 0.0
         self.metrics = {}
         self.detections = {}
         self.camera_status = {}
@@ -231,6 +233,11 @@ class DashboardServer:
             self.frames[source] = frame
             if source in {"browser", "video"}:
                 self.frames["live"] = frame
+                self.live_at = time.monotonic()
+
+    def _live_is_old(self):
+        """True once the browser camera or video has stopped sending, so its last picture is never shown as live."""
+        return time.monotonic() - self.live_at > LIVE_SECONDS
 
     @property
     def frame(self):
@@ -438,7 +445,8 @@ class DashboardServer:
                 require(request, "view")
             with owner.frame_lock:
                 data = {"status": owner.status, "video": dict(owner.video), "metrics": dict(owner.metrics),
-                        "cameras": dict(owner.camera_status), "sources": sorted(owner.frames),
+                        "cameras": dict(owner.camera_status), "sources": sorted(name for name in owner.frames
+                                          if name != "live" or not owner._live_is_old()),
                         "objects": {"enabled": owner.show_objects,
                                     "error": owner.objects_error if owner.show_objects else None,
                                     "counts": {source: result["counts"] for source, result in owner.detections.items()
@@ -602,7 +610,7 @@ class DashboardServer:
                 last, sent_at = None, 0.0
                 while not owner.stopping.is_set():
                     with owner.frame_lock:
-                        frame = owner.frames.get(source)
+                        frame = None if source == "live" and owner._live_is_old() else owner.frames.get(source)
                     # Send new frames immediately and repeat the latest one twice a second as a keep-alive.
                     if frame is not None and (frame is not last or time.monotonic() - sent_at >= 0.5):
                         last, sent_at = frame, time.monotonic()
