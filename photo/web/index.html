@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Object Detection: find and name everything in a photo</title>
+<meta name="description" content="Upload a road, shop or home photo. See each person, vehicle and object named, with its own cut-out picture.">
+<meta name="theme-color" content="#0a4aa3">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="sign">
+  <a class="brand" href="/"><img src="icon.svg" alt="" width="36" height="36">Object Detection</a>
+  <h1>See what the camera sees</h1>
+  <p>Add a photo. Every person, vehicle and object gets a name and its own cut-out picture.</p>
+</header>
+
+<main>
+  <section class="controls" aria-label="What to find">
+    <fieldset class="places">
+      <legend>Where is the camera?</legend>
+      <label><input type="radio" name="place" value="traffic" checked><span><b>Traffic</b>Vehicles, helmets and number plates</span></label>
+      <label><input type="radio" name="place" value="cctv"><span><b>Other CCTV</b>Only the things you choose</span></label>
+      <label><input type="radio" name="place" value="everything"><span><b>Everything</b>All things it knows</span></label>
+    </fieldset>
+    <fieldset id="things" class="things" hidden>
+      <legend>What should it find?</legend>
+      <div id="thing-list"></div>
+    </fieldset>
+  </section>
+
+  <section class="board" aria-label="Photo">
+    <div id="empty" class="empty">
+      <p><b>Drop a photo here</b> or choose one of these.</p>
+      <div class="row">
+        <label class="button main">Choose a photo<input id="file" type="file" accept="image/*"></label>
+        <label class="button phone-only">Take a photo<input id="shot" type="file" accept="image/*" capture="environment"></label>
+      </div>
+      <div id="samples" class="samples"></div>
+    </div>
+    <div id="view" hidden>
+      <div id="stage" class="stage">
+        <img id="photo" alt="Your photo">
+        <div id="marked" class="marked"><canvas id="boxes"></canvas></div>
+        <div id="divider" class="divider" aria-hidden="true"><i></i></div>
+        <input id="wipe" type="range" min="0" max="100" value="100" aria-label="Compare detection with the original photo">
+        <p id="busy" class="busy" role="status" hidden>Looking at your photo…</p>
+      </div>
+      <div class="bar">
+        <div class="views" role="group" aria-label="View">
+          <button type="button" data-wipe="100">Detection</button>
+          <button type="button" data-wipe="50">Compare</button>
+          <button type="button" data-wipe="0">Original</button>
+        </div>
+        <div class="row">
+          <button type="button" id="save-photo">Save marked photo</button>
+          <button type="button" id="again" class="main">New photo</button>
+        </div>
+      </div>
+    </div>
+    <p id="message" class="message" role="alert" hidden></p>
+  </section>
+
+  <section id="results" class="results" hidden aria-label="Things found">
+    <div class="results-head">
+      <h2 id="total"></h2>
+      <button type="button" id="save-all">Save all cut-outs</button>
+    </div>
+    <div id="names" class="names" role="group" aria-label="Show one name"></div>
+    <div id="cuts" class="cuts"></div>
+  </section>
+
+  <section class="facts">
+    <h2>Good to know</h2>
+    <dl>
+      <div><dt>Your photo stays yours</dt><dd>It is checked and then forgotten. Nothing is saved on the website.</dd></div>
+      <div><dt>It can be wrong</dt><dd>Small, far or hidden things may be missed or named wrongly. Check before you act on a result.</dd></div>
+      <div><dt>It never says who someone is</dt><dd>It finds a person, not a name or identity.</dd></div>
+      <div><dt>“No helmet” is only for riders</dt><dd>People walking or sitting in a car are not marked.</dd></div>
+    </dl>
+  </section>
+</main>
+<footer><p>Made by Naman Vasani. <a href="credits.html">Photo credits</a></p></footer>
+<dialog id="big"><button type="button" id="big-close">Close</button><img id="big-img" alt=""><p id="big-name" class="plate"></p></dialog>
+<script src="app.js"></script>
+</body>
+</html>
