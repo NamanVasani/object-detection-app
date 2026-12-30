@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from datetime import date, timedelta
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import socket
 import tempfile
 import threading
@@ -24,13 +26,23 @@ import uvicorn
 import auth
 from event_store import (STORAGE, RETENTION_DAYS, KEEP_CONFIRMED, PRIVACY_MODE, bulk_apply, clean_expired_events,
                          delete_event, event_folder, event_stats, repeat_offenders, export_csv, export_zip, list_audit,
-                         get_setting, query_events, record_audit, update_review)
+                         get_setting, query_events, record_audit, set_setting, update_review)
 
 PROJECT = Path(__file__).resolve().parent
 STATIC = PROJECT / "static"
 DEFAULT_PORT = 8003
+LOGIN_WINDOW = 15 * 60  # wrong passwords older than this are forgotten
+LOGIN_BLOCK = 60  # seconds without sign-in after too many wrong passwords
+ADDRESS_FAILURES = 5
+ACCOUNT_FAILURES = 30  # one account attacked from many addresses
+STREAM_CHECK_SECONDS = 3  # how often an open live picture checks that its viewer is still signed in
+# Any of these means the request came through a proxy or tunnel, not straight from a browser on this computer.
+PROXY_HEADERS = ("forwarded", "via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+                 "cf-connecting-ip", "cf-ray", "tailscale-user-login")
 LIVE_SECONDS = 5  # a live picture older than this is not shown any more
 SESSION_COOKIE = "helmet_session"
+DEVICE_COOKIE = "helmet_device"  # marks a browser that has signed in to this account before
+DEVICE_DAYS = 180
 MAX_VIDEO_BYTES = 250 * 1024 * 1024
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 CODE_FILES = ("app.py", "dashboard.py", "event_store.py", "auth.py", "alerts.py", "cameras.py", "reports_pdf.py",
@@ -67,6 +79,81 @@ def _is_https(request):
         return True
     peer = request.client.host if request.client else ""
     return _is_loopback(peer) and request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+
+def _is_local(request):
+    """True only for a browser on this computer. Tunnel visitors also arrive from 127.0.0.1, so check more than that."""
+    host = request.headers.get("host", "").lower()
+    name = host[1:].split("]")[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+    return (_is_loopback(request.client.host if request.client else "") and _is_loopback(name)
+            and not any(header in request.headers for header in PROXY_HEADERS))
+
+
+def _client_address(request):
+    """The visitor's own address. Proxy headers count only when the proxy runs on this computer."""
+    peer = request.client.host if request.client else "?"
+    if not _is_loopback(peer):
+        return peer
+    # Proxies add the address they saw at the end (Cloudflare and Tailscale both do). Everything before it, and every
+    # other address header, can be invented by the visitor. The header may also arrive as several separate lines.
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for")).rsplit(",", 1)[-1]
+    try:
+        # "%zone" suffixes would give one visitor endless different addresses.
+        return str(ipaddress.ip_address(forwarded.strip().split("%", 1)[0]))
+    except ValueError:
+        return peer
+
+
+def _address_group(address):
+    """One home or phone owns a whole IPv6 /64, so count wrong passwords for all of it together."""
+    try:
+        parsed = ipaddress.ip_address(address)
+        if parsed.version == 6:
+            if parsed.ipv4_mapped:
+                return str(parsed.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    except ValueError:
+        pass
+    return address
+
+
+class LoginLimiter:
+    """Pause sign-in after repeated wrong passwords, per visitor address and per account."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failures = {}
+
+    @staticmethod
+    def _keys(address, username, visitor):
+        # Strangers must not lock out the owner: browsers that signed in before ("known") are counted apart from "new"
+        # ones, and this computer ("local") has only the address limit.
+        keys = [(("address", _address_group(address)), ADDRESS_FAILURES)]
+        return keys if visitor == "local" else keys + [((visitor, username), ACCOUNT_FAILURES)]
+
+    def blocked(self, address, username, visitor):
+        now = time.monotonic()
+        with self.lock:
+            for key, limit in self._keys(address, username, visitor):
+                recent = [at for at in self.failures.get(key, ()) if now - at < LOGIN_WINDOW]
+                if len(recent) >= limit and now - recent[-1] < LOGIN_BLOCK:
+                    return True
+        return False
+
+    def failed(self, address, username, visitor):
+        now = time.monotonic()
+        with self.lock:
+            if len(self.failures) > 1000:
+                self.failures = {key: times for key, times in self.failures.items() if now - times[-1] < LOGIN_WINDOW}
+            for key, limit in self._keys(address, username, visitor):
+                recent = [at for at in self.failures.get(key, ()) if now - at < LOGIN_WINDOW]
+                self.failures[key] = (recent + [now])[-limit:]
+
+    def succeeded(self, address, username):
+        with self.lock:
+            self.failures.pop(("address", _address_group(address)), None)
+            self.failures.pop(("new", username), None)
+            self.failures.pop(("known", username), None)
 
 
 class HostOriginMiddleware:
@@ -132,7 +219,7 @@ class DashboardServer:
         self.video = {"state": "idle", "frames": 0, "total": 0, "error": ""}
         self.cleanup_after = time.monotonic() + 3600
         self.version = code_version()
-        self.login_failures = {}
+        self.login_limiter = LoginLimiter()
         self.setup_lock = threading.Lock()
         self.stopping = threading.Event()
 
@@ -392,18 +479,38 @@ class DashboardServer:
             return {"auth_enabled": owner.require_auth, "user": user, "setup_required": setup,
                     "permissions": sorted(auth.PERMISSIONS.get(user["role"], ())) if user else []}
 
+        def device_mark(username, issued):
+            """Proof that this browser signed in to this account before. It never replaces the password, and it stops
+            counting after DEVICE_DAYS, a password change or removal of the account."""
+            with owner.setup_lock:
+                key = get_setting(owner.storage, "device_key")
+                if not key:
+                    key = secrets.token_hex(32)
+                    set_setting(owner.storage, "device_key", key)
+            text = json.dumps([username, issued, auth.password_mark(owner.storage, username)])
+            return f"{issued}.{hmac.new(bytes.fromhex(key), text.encode(), hashlib.sha256).hexdigest()}"
+
+        def known_device(request, username):
+            value = request.cookies.get(DEVICE_COOKIE, "")
+            issued = value.split(".", 1)[0]
+            if not re.fullmatch(r"[0-9]{1,12}", issued) or not 0 <= time.time() - int(issued) < DEVICE_DAYS * 86400:
+                return False
+            return hmac.compare_digest(value.encode(), device_mark(username, int(issued)).encode())
+
         def login_response(user, request):
             token = auth.create_session(owner.storage, user["username"])
             response = JSONResponse({"user": user})
             response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", path="/",
                                 secure=_is_https(request), max_age=auth.SESSION_HOURS * 3600)
+            response.set_cookie(DEVICE_COOKIE, device_mark(user["username"], int(time.time())), httponly=True, samesite="strict",
+                                path="/api/login", secure=_is_https(request), max_age=DEVICE_DAYS * 86400)
             return response
 
         @app.post("/api/setup")
         async def setup(request: Request):
             if not owner.require_auth or auth.user_count(owner.storage):
                 raise HTTPException(409, "Setup is already complete")
-            if not _is_loopback(request.client.host if request.client else ""):
+            if not _is_local(request):
                 raise HTTPException(403, "Create the first admin from the computer running Object Detection")
             data = await read_json(request)
             with owner.setup_lock:
@@ -416,17 +523,16 @@ class DashboardServer:
         @app.post("/api/login")
         async def login(request: Request):
             data = await read_json(request)
-            client = request.client.host if request.client else "?"
-            failures, until = owner.login_failures.get(client, (0, 0))
-            if until > time.monotonic():
+            client, username = _client_address(request), str(data.get("username", ""))[:64]
+            visitor = "local" if _is_local(request) else "known" if known_device(request, username) else "new"
+            if owner.login_limiter.blocked(client, username, visitor):
                 raise HTTPException(429, "Too many failed sign-ins. Wait a minute and retry.")
             user = auth.authenticate(owner.storage, data.get("username", ""), data.get("password", ""))
             if not user:
-                failures += 1
-                owner.login_failures[client] = (failures, time.monotonic() + 60 if failures >= 5 else 0)
-                record_audit(owner.storage, str(data.get("username", ""))[:64], "login_failed", client)
+                owner.login_limiter.failed(client, username, visitor)
+                record_audit(owner.storage, username, "login_failed", client)
                 raise HTTPException(401, "Wrong username or password")
-            owner.login_failures.pop(client, None)
+            owner.login_limiter.succeeded(client, username)
             audit(user, "login", client)
             return login_response(user, request)
 
@@ -607,8 +713,13 @@ class DashboardServer:
                 raise HTTPException(503, "No live detector is running")
 
             async def frames():
-                last, sent_at = None, 0.0
+                last, sent_at, checked_at = None, 0.0, time.monotonic()
                 while not owner.stopping.is_set():
+                    # Signing out, a new password or a removed account must also end a picture that is already open.
+                    if time.monotonic() - checked_at >= STREAM_CHECK_SECONDS:
+                        if not auth.allowed(current_user(request), "view"):
+                            return
+                        checked_at = time.monotonic()
                     with owner.frame_lock:
                         frame = None if source == "live" and owner._live_is_old() else owner.frames.get(source)
                     # Send new frames immediately and repeat the latest one twice a second as a keep-alive.

@@ -97,8 +97,9 @@ class PwaTests(unittest.TestCase):
         self.assertGreater(checked, 20)
 
     def test_session_cookie_is_httponly_strict_and_secure_behind_local_https_proxy(self):
-        status, headers = self.post("/api/setup", {"username": "admin", "password": "correct horse battery"},
-                                    {"X-Forwarded-Proto": "https"})
+        credentials = {"username": "admin", "password": "correct horse battery"}
+        self.post("/api/setup", credentials)
+        status, headers = self.post("/api/login", credentials, {"X-Forwarded-Proto": "https"})
         self.assertEqual(status, 200)
         cookie = headers["Set-Cookie"].lower()
         for part in ("httponly", "samesite=strict", "secure", "path=/"):

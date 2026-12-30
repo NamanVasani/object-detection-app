@@ -24,7 +24,7 @@ for webcams, phones and CCTV, and a secure web dashboard where people review eve
 - Product features: roles and audit log, quick review with keyboard shortcuts, analytics, CSV/ZIP/PDF exports,
   WhatsApp/email/webhook alerts, nightly encrypted backups, privacy mode (face blur), DPDP-oriented retention.
 - Engineering: FastAPI + SQLite, strict CSP, scrypt passwords, HTTPS on the LAN, launchd/Docker/systemd deploys,
-  191 Python tests + jsdom browser tests in GitHub Actions, and a guarded retraining loop that never swaps the model
+  200 Python tests + jsdom browser tests in GitHub Actions, and a guarded retraining loop that never swaps the model
   without proof it is better.
 
 **Tech:** Python · PyTorch / Ultralytics YOLOv8 · OpenCV · FastAPI · SQLite · vanilla JS · Tesseract OCR · ONVIF ·
@@ -137,7 +137,9 @@ brew install cloudflared
 
 The link has a real certificate (phone cameras work without warnings), changes every run, and stops working when you
 close it. **Change the admin password first**: the login page is reachable from the internet while the tunnel is open.
-All tunnel visitors share one login rate limit (5 wrong passwords lock sign-in for a minute).
+The first admin can only be created on this computer itself, and `remote_access.py` won't open a link before that is done.
+Five wrong passwords from one address pause sign-in for that address for a minute. Many wrong passwords for one account
+pause it for everyone except this computer and browsers that have signed in to that account before.
 
 ## Alerts
 

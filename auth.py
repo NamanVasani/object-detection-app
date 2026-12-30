@@ -106,6 +106,13 @@ def authenticate(root, username, password):
     return {"username": username, "role": row[1]} if verify_password(str(password), row[0]) else None
 
 
+def password_mark(root, username):
+    """Changes whenever the password changes; empty when the account does not exist."""
+    with _database(root) as connection:
+        row = connection.execute("SELECT password FROM users WHERE username=?", (str(username),)).fetchone()
+    return hashlib.sha256(row[0].encode()).hexdigest() if row else ""
+
+
 def _token_key(token):
     return hashlib.sha256(token.encode()).hexdigest()
 

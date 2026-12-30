@@ -41,6 +41,9 @@ DEFAULTS = {
     "whatsapp_to": "",
 }
 SECRET_FIELDS = ("webhook_token", "smtp_password", "twilio_auth_token")
+# A saved secret belongs to the place it was typed for: when one of these changes, the secret is forgotten.
+SECRET_DESTINATIONS = {"webhook_token": ("webhook_url",), "smtp_password": ("smtp_host", "smtp_port", "smtp_user"),
+                       "twilio_auth_token": ("twilio_account_sid",)}
 TWILIO_API = "https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json"
 PHONE_RE = re.compile(r"\+[1-9]\d{7,14}\Z")
 HEALTH_INTERVAL = 15 * 60  # at most one camera/detector problem alert per source every 15 minutes
@@ -81,6 +84,9 @@ def save_settings(root, incoming):
         else:
             value = str(value).strip()[:500]
         updated[key] = value
+    for name, places in SECRET_DESTINATIONS.items():
+        if not incoming.get(name) and any(updated[place] != current[place] for place in places):
+            updated[name] = ""
     for key in ("webhook_url", "dashboard_url"):
         if updated[key] and urlparse(updated[key]).scheme not in {"http", "https"}:
             raise ValueError(f"{key.replace('_', ' ').capitalize()} must start with http:// or https://")

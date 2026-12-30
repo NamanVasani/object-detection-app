@@ -1,10 +1,12 @@
 """HTTP tests for login, roles, exports, bulk review, cameras, alerts and security headers."""
 from datetime import date
+import http.client
 from http.cookiejar import CookieJar
 import io
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -14,6 +16,7 @@ import zipfile
 import numpy as np
 
 import auth
+import dashboard
 from dashboard import DashboardServer
 from event_store import associate_objects, save_event
 
@@ -92,6 +95,161 @@ class ServerFeatureTests(unittest.TestCase):
         codes = [client.status_of("/api/login", {"username": "admin", "password": "nope nope nope"}) for _ in range(6)]
         self.assertEqual(codes[:5], [401] * 5)
         self.assertEqual(codes[5], 429)
+
+    def tunnel(self, path, payload, address="203.0.113.7", **headers):
+        """A request as cloudflared delivers it: from 127.0.0.1, with the visitor's address in a header."""
+        self.server.extra_hosts = {"*.trycloudflare.com"}
+        request = Request(self.base + path, data=json.dumps(payload).encode(), headers={
+            "Content-Type": "application/json", "Host": "calm-river.trycloudflare.com",
+            "CF-Connecting-IP": address, "X-Forwarded-For": address, **headers})
+        try:
+            with build_opener().open(request, timeout=10) as response:
+                return response.status
+        except HTTPError as error:
+            return error.code
+
+    def test_first_admin_cannot_be_created_through_a_tunnel(self):
+        account = {"username": "stranger", "password": "correct horse battery"}
+        self.assertEqual(self.tunnel("/api/setup", account), 403)
+        for name in ("X-Forwarded-For", "X-Forwarded-Proto", "Forwarded", "Via"):
+            request = Request(self.base + "/api/setup", data=json.dumps(account).encode(),
+                              headers={"Content-Type": "application/json", name: "1.2.3.4"})
+            with self.assertRaises(HTTPError) as caught:
+                build_opener().open(request, timeout=10)
+            self.assertEqual(caught.exception.code, 403, name)
+        # A proxy that adds no headers still shows its public name.
+        self.server.extra_hosts = {"*.trycloudflare.com"}
+        request = Request(self.base + "/api/setup", data=json.dumps(account).encode(),
+                          headers={"Content-Type": "application/json", "Host": "calm-river.trycloudflare.com"})
+        with self.assertRaises(HTTPError) as caught:
+            build_opener().open(request, timeout=10)
+        self.assertEqual(caught.exception.code, 403)
+        self.assertTrue(Client(self.base).call("/api/session")["setup_required"])
+        self.admin()
+
+    def test_wrong_passwords_block_only_the_visitor_who_typed_them(self):
+        self.admin()
+        wrong = {"username": "admin", "password": "nope nope nope"}
+        right = {"username": "admin", "password": "correct horse battery"}
+        self.assertEqual([self.tunnel("/api/login", wrong) for _ in range(6)], [401] * 5 + [429])
+        self.assertEqual(self.tunnel("/api/login", right), 429)
+        self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9"), 200)
+        self.assertEqual(Client(self.base).status_of("/api/login", right), 200)
+        ipv6 = [self.tunnel("/api/login", {**wrong, "username": "other"}, address=f"2001:db8::{n}") for n in range(1, 7)]
+        self.assertEqual(ipv6, [401] * 5 + [429])
+        entries = [entry for entry in self.signed_in().call("/api/audit")["entries"]
+                   if entry["action"] == "login_failed"]
+        self.assertIn("203.0.113.7", {entry["target"] for entry in entries})
+
+    def signed_in(self):
+        client = Client(self.base)
+        client.call("/api/login", {"username": "admin", "password": "correct horse battery"})
+        return client
+
+    def test_one_account_attacked_from_many_addresses_is_paused_but_not_on_this_computer(self):
+        self.admin()
+        right = {"username": "admin", "password": "correct horse battery"}
+        with patch("dashboard.ACCOUNT_FAILURES", 8):
+            codes = [self.tunnel("/api/login", {"username": "admin", "password": "nope nope nope"},
+                                 address=f"203.0.113.{n}") for n in range(1, 10)]
+            self.assertEqual(codes, [401] * 8 + [429])
+            self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9"), 429)  # unknown browser
+            request = Request(self.base + "/api/login", data=json.dumps(right).encode(),
+                              headers={"Content-Type": "application/json"})
+            with build_opener().open(request, timeout=10) as response:  # this computer
+                cookies = response.headers.get_all("Set-Cookie")
+            device = next(item for item in cookies if item.startswith("helmet_device=")).split(";")[0]
+            for n in range(20, 29):
+                self.tunnel("/api/login", {"username": "admin", "password": "nope nope nope"}, address=f"203.0.113.{n}")
+            self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9", Cookie="helmet_device=0"), 429)
+            self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9", Cookie=device), 200)
+
+    def test_invented_addresses_do_not_avoid_the_limit(self):
+        self.admin()
+        body = json.dumps({"username": "admin", "password": "nope nope nope"})
+
+        def attempts(headers):
+            codes = []
+            for n in range(6):
+                connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+                connection.putrequest("POST", "/api/login", skip_host=True)
+                for name, value in [("Host", "calm-river.trycloudflare.com"), ("Content-Type", "application/json"),
+                                    ("Content-Length", str(len(body)))] + headers(n):
+                    connection.putheader(name, value)
+                connection.endheaders(body.encode())
+                codes.append(connection.getresponse().status)
+                connection.close()
+            return codes
+
+        self.server.extra_hosts = {"*.trycloudflare.com"}
+        limited = [401] * 5 + [429]
+        self.assertEqual(attempts(lambda n: [("CF-Connecting-IP", f"203.0.113.{n}"), ("X-Forwarded-For", "198.51.100.1")]),
+                         limited)
+        self.assertEqual(attempts(lambda n: [("X-Forwarded-For", f"10.0.0.{n}, 198.51.100.2")]), limited)
+        self.assertEqual(attempts(lambda n: [("X-Forwarded-For", f"10.0.0.{n}"), ("X-Forwarded-For", "198.51.100.3")]),
+                         limited)
+        self.assertEqual(attempts(lambda n: [("X-Forwarded-For", f"fe80::1%{n}")]), limited)
+
+    def test_known_browser_mark_ends_with_the_password_and_has_its_own_limit(self):
+        admin = self.admin()
+
+        def device():
+            request = Request(self.base + "/api/login", data=json.dumps(
+                {"username": "admin", "password": password}).encode(), headers={"Content-Type": "application/json"})
+            with build_opener().open(request, timeout=10) as response:
+                return next(item for item in response.headers.get_all("Set-Cookie")
+                            if item.startswith("helmet_device=")).split(";")[0]
+
+        def guess(n, cookie):
+            return self.tunnel("/api/login", {"username": "admin", "password": "nope nope nope"},
+                               address=f"203.0.113.{n}", Cookie=cookie)
+
+        password = "correct horse battery"
+        with patch("dashboard.ACCOUNT_FAILURES", 6):
+            old = device()
+            self.assertEqual([guess(n, old) for n in range(7)], [401] * 6 + [429])  # a stolen mark is limited too
+            password = "another good password"
+            admin.call("/api/users/admin", {"password": password}, method="PATCH")
+            new = device()
+            self.assertEqual([guess(n, "x=1") for n in range(20, 27)], [401] * 6 + [429])
+            right = {"username": "admin", "password": password}
+            self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9", Cookie=old), 429)
+            later = time.time() + (dashboard.DEVICE_DAYS + 1) * 86400
+            with patch("dashboard.time.time", return_value=later):
+                self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9", Cookie=new), 429)
+            self.assertEqual(self.tunnel("/api/login", right, address="198.51.100.9", Cookie=new), 200)
+
+    def test_old_wrong_passwords_are_forgotten(self):
+        limiter = dashboard.LoginLimiter()
+        with patch("dashboard.time.monotonic", return_value=1000.0) as clock:
+            for _ in range(5):
+                limiter.failed("203.0.113.7", "admin", "new")
+            self.assertTrue(limiter.blocked("203.0.113.7", "admin", "new"))
+            clock.return_value = 1061.0
+            self.assertFalse(limiter.blocked("203.0.113.7", "admin", "new"))
+            clock.return_value = 1000.0 + dashboard.LOGIN_WINDOW + 1
+            limiter.failed("203.0.113.7", "admin", "new")
+            self.assertFalse(limiter.blocked("203.0.113.7", "admin", "new"))
+
+    def test_open_live_picture_ends_when_the_viewer_loses_access(self):
+        admin = self.admin()
+        for change in ("sign out", "account removed"):
+            admin.call("/api/users", {"username": "viewer1", "password": "viewer password", "role": "viewer"})
+            viewer = Client(self.base)
+            viewer.call("/api/login", {"username": "viewer1", "password": "viewer password"})
+            self.server.update_frame(b"\xff\xd8picture", source="camera:1")
+            with patch("dashboard.STREAM_CHECK_SECONDS", 0.2), \
+                    viewer.opener.open(self.base + "/stream?source=camera:1", timeout=5) as response:
+                self.assertIn(b"--frame", response.readline())
+                if change == "sign out":
+                    viewer.call("/api/logout", {})
+                else:
+                    admin.call("/api/users/viewer1", method="DELETE")
+                started = time.monotonic()
+                response.read()  # returns only because the server closed the picture
+                self.assertLess(time.monotonic() - started, 4, change)
+            if change == "sign out":
+                admin.call("/api/users/viewer1", method="DELETE")
 
     def test_last_admin_cannot_be_removed_or_demoted(self):
         admin = self.admin()
@@ -207,6 +365,24 @@ class ServerFeatureTests(unittest.TestCase):
         with patch("alerts.send_webhook") as webhook:
             self.assertEqual(admin.call("/api/alerts/test", {})["result"], "sent:webhook")
             self.assertEqual(webhook.call_args[0][0]["webhook_token"], "tok-123")
+
+    def test_saved_alert_secrets_are_not_sent_to_a_new_place(self):
+        admin = self.admin()
+        def put(**values):
+            return admin.call("/api/settings/alerts", values, method="PUT")
+        put(webhook_url="https://hooks.example.test/x", webhook_token="tok-123",
+            smtp_host="smtp.example.test", smtp_user="u", smtp_password="pw-123")
+        shown = put(webhook_url="https://hooks.example.test/x", webhook_token="", smtp_host="smtp.example.test",
+                    smtp_port=587, smtp_user="u", smtp_password="")
+        self.assertTrue(shown["webhook_token_set"] and shown["smtp_password_set"])
+        shown = put(webhook_url="https://other.example.test/x", webhook_token="")
+        self.assertFalse(shown["webhook_token_set"])
+        self.assertTrue(shown["smtp_password_set"])
+        for change in ({"smtp_host": "smtp.other.test"}, {"smtp_port": 2525}, {"smtp_user": "someone"}):
+            put(smtp_password="pw-123")
+            self.assertFalse(put(smtp_password="", **change)["smtp_password_set"], change)
+        shown = put(webhook_url="https://third.example.test/x", webhook_token="new-token")
+        self.assertTrue(shown["webhook_token_set"])
 
     def test_video_cancel_requires_active_job(self):
         admin = self.admin()

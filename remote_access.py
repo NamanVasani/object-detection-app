@@ -1,4 +1,4 @@
-"""Open the Helmet dashboard from anywhere (mobile data, another Wi-Fi) with a free Cloudflare quick tunnel.
+"""Open the Object Detection dashboard from anywhere (mobile data, another Wi-Fi) with a free Cloudflare quick tunnel.
 
 No account and no router changes: cloudflared makes an outbound connection and prints a random
 https://<words>.trycloudflare.com address with a real certificate, so phone cameras work without warnings.
@@ -11,12 +11,15 @@ Before the first run:
 Then: python remote_access.py
 """
 import argparse
+import json
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+from urllib.request import Request, urlopen
 
-PORT = 8003  # fixed for Helmet (see .cursor/rules/local-ports.mdc)
+PORT = 8003  # fixed for this app (see .cursor/rules/local-ports.mdc)
 URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 
@@ -31,6 +34,26 @@ def find_url(line):
     return match.group(0) if match and "api.trycloudflare.com" not in match.group(0) else None
 
 
+def unsafe_reason(https=True, port=PORT):
+    """Why the dashboard must not be opened to the internet yet, or None when it is ready."""
+    context = None
+    if https:  # self-signed certificate on this same computer
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    address = f"{'https' if https else 'http'}://127.0.0.1:{port}"
+    try:
+        with urlopen(Request(address + "/api/session"), timeout=10, context=context) as response:
+            session = json.loads(response.read())
+    except (OSError, ValueError) as exc:
+        return f"Object Detection is not answering at {address} ({exc}). Start it first, then run this again."
+    if not session.get("auth_enabled"):
+        return "Sign-in is turned off, so anyone with the link could use the dashboard. Turn it on first."
+    if session.get("setup_required"):
+        return f"No admin account exists yet. Open {address} on this computer and create it first."
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--http", action="store_true", help="The service runs without --lan (plain http locally)")
@@ -38,6 +61,10 @@ def main(argv=None):
     cloudflared = shutil.which("cloudflared")
     if not cloudflared:
         print("cloudflared is not installed. Install it (free) with:  brew install cloudflared")
+        return 1
+    reason = unsafe_reason(https=not args.http)
+    if reason:
+        print(reason)
         return 1
     process = subprocess.Popen(tunnel_command(cloudflared, https=not args.http), stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True)
@@ -47,7 +74,7 @@ def main(argv=None):
             url = find_url(line)
             if url and not shown:
                 shown = True
-                print(f"\nHelmet is reachable from anywhere at:\n\n    {url}\n")
+                print(f"\nObject Detection is reachable from anywhere at:\n\n    {url}\n")
                 print("Open it on your phone (mobile data works too) and sign in. Press Ctrl+C to close the link.")
                 print("If it says 'Use this dashboard from its configured address', re-run install_service.py "
                       "with --tunnel.\n")

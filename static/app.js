@@ -1095,9 +1095,15 @@ async function saveAlerts(event) {
     'twilio_account_sid', 'twilio_auth_token', 'whatsapp_from', 'whatsapp_to']) {
     payload[key] = form[key].value.trim();
   }
+  const secrets = {webhook_token: 'bearer token', smtp_password: 'SMTP password', twilio_auth_token: 'Twilio token'};
+  const wasSaved = Object.keys(secrets).filter(key => form[key].placeholder.startsWith('saved'));
   try {
-    fillAlerts(await api('/api/settings/alerts', {method: 'PUT', json: payload}));
-    setText('#alerts-msg', 'Alert settings saved.');
+    const saved = await api('/api/settings/alerts', {method: 'PUT', json: payload});
+    fillAlerts(saved);
+    const forgotten = wasSaved.filter(key => !saved[`${key}_set`]).map(key => secrets[key]);
+    setText('#alerts-msg', forgotten.length
+      ? `Alert settings saved. You changed where alerts are sent, so type the ${forgotten.join(' and ')} again and save.`
+      : 'Alert settings saved.');
   } catch (error) { setText('#alerts-msg', error.message); }
 }
 

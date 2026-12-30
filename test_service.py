@@ -1,5 +1,6 @@
 from pathlib import Path
 import plistlib
+import tempfile
 import unittest
 
 from install_service import service_config
@@ -63,3 +64,19 @@ class TunnelTests(unittest.TestCase):
         self.assertIsNone(find_url("Requesting new quick Tunnel on https://api.trycloudflare.com..."))
         self.assertEqual(tunnel_command("cf")[-3:], ["--url", "https://127.0.0.1:8003", "--no-tls-verify"])
         self.assertEqual(tunnel_command("cf", https=False)[-1], "http://127.0.0.1:8003")
+
+    def test_remote_access_refuses_an_unprotected_dashboard(self):
+        import auth
+        from dashboard import DashboardServer
+        from remote_access import unsafe_reason
+        with tempfile.TemporaryDirectory() as temp:
+            server = DashboardServer(port=0, storage=Path(temp), require_auth=True).start()
+            try:
+                self.assertIn("No admin account", unsafe_reason(https=False, port=server.port))
+                auth.create_user(Path(temp), "admin", "correct horse battery", "admin")
+                self.assertIsNone(unsafe_reason(https=False, port=server.port))
+                server.require_auth = False
+                self.assertIn("Sign-in is turned off", unsafe_reason(https=False, port=server.port))
+            finally:
+                server.close()
+            self.assertIn("not answering", unsafe_reason(https=False, port=server.port))
